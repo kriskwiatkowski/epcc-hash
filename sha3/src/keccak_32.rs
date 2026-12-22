@@ -252,48 +252,19 @@ pub fn keccak_round_parameterized(
     state[1] ^= rc_o;
 }
 
+/// Identity lane mapping: logical lane `i` lives at physical slot `i`.
+/// Round 0 always starts from the canonical, unrotated layout, so it is
+/// just `keccak_round_parameterized` with this table.
+const IDENTITY_LANES: [usize; 25] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+    21, 22, 23, 24,
+];
+
 /// Keccak Round 0: Classical state representation.
 /// Operates on the fresh, unrotated state with all rotation offsets at zero.
 #[allow(dead_code)] // Reference implementation
 pub fn keccak_round0(state: &mut [u32; 50], rc_e: u32, rc_o: u32) {
-    // Theta: Compute C[x] = XOR of column x
-    let mut ce = [0u32; 5];
-    let mut co = [0u32; 5];
-    for x in 0..5 {
-        let mut e = 0u32;
-        let mut o = 0u32;
-        for y in 0..5 {
-            let i = x + 5 * y;
-            e ^= state[2 * i];
-            o ^= state[2 * i + 1];
-        }
-        ce[x] = e;
-        co[x] = o;
-    }
-
-    // D[x] = C[x-1] XOR rotl(C[x+1], 1)
-    let mut de = [0u32; 5];
-    let mut do_ = [0u32; 5];
-    for x in 0..5 {
-        (de[x], do_[x]) = theta_d_bi(&ce, &co, x);
-    }
-
-    // Apply D to all lanes
-    for y in 0..5 {
-        for x in 0..5 {
-            let i = x + 5 * y;
-            state[2 * i + 0] ^= de[x];
-            state[2 * i + 1] ^= do_[x];
-        }
-    }
-
-    // Rho + Pi + Chi: Fused step (no intermediate be/bo arrays)
-    // Keeps rotated lanes in local arrays, computes Chi immediately, stores results
-    rho_pi_chi_fused(state, |i| 2 * i);
-
-    // Iota
-    state[0] ^= rc_e;
-    state[1] ^= rc_o;
+    keccak_round_parameterized(state, &IDENTITY_LANES, 0, rc_e, rc_o);
 }
 
 /// Keccak Round 1: Lazy rotated state with permuted lane ordering.
@@ -422,19 +393,21 @@ fn permute_unrolled(state: &mut [u32; 50]) {
         // Pi (Algorithm 3 of FIPS-202) says output lane (x, y) comes from input
         // lane ((x + 3y) % 5, x).
         // Code stores result in place, that is result x of row y goes into slot
-        // PI_SRC[y][x'], with x' = (x + s*y) % 5. Before this round, that slot
+        // PI_SRC[y][x'], with x' = (x + s*y) % 5. Before a round, that slot
         // held the input lane of output (x', y), which by Pi is lane
         // ((x' + 3y) % 5, x'). Substituting x':
         //   first:  x' + 3y = (x + s*y) + 3y = x + (s+3)*y
         //   second: x'      =  x + s*y
         // So each round, logical lane (x, y) moves into a new lane T(x,y):
         //   T(x, y) = (x + (s+3)*y, x + s*y) % 5.
-        // We can represent this transformation as a matrix multiplication modulo 5.
+        // So now, lets represent this transformation as a matrix multiplication
+        // modulo 5:
         //   T(x, y) =  M * (x, y),  where M = [[1, s+3], [1, s]]
         // In this code we use s=1, with it we get M=[[1, 4], [1, 1]]. After four
-        // rounds, M is multiplied 4 times. We can notice that M^4 = I (mod 5). That
+        // rounds, M is multiplied 4 times. We notice that M^4 = I (mod 5). That
         // is, after 4 rounds the lanes return to their original positions. The lane
         // maps L1, L2, L3 are M, M^2, M^3, and round 4 starts again from the identity.
+        //
         // NOTE: with other values for s, the identity may be reached after 4, 8 or
         // 24 rounds.
         keccak_round0(state, RC[4 * i + 0].even, RC[4 * i + 0].odd);

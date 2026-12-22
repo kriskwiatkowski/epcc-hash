@@ -2,6 +2,7 @@ core::arch::global_asm!(r#"
 	.syntax unified
 	.thumb
 	.arch armv8-m.main
+	.arch_extension dsp
 
 	.text
 
@@ -65,6 +66,7 @@ core::arch::global_asm!(r#"
 	.syntax unified
 	.thumb
 	.arch armv8-m.main
+	.arch_extension dsp
 
 	.text
 
