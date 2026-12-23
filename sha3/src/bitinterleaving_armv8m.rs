@@ -1,8 +1,8 @@
-core::arch::global_asm!(r#"
+core::arch::global_asm!(
+    r#"
 	.syntax unified
 	.thumb
 	.arch armv8-m.main
-	.arch_extension dsp
 
 	.text
 
@@ -57,16 +57,23 @@ Lconv_into_bi.ENTRY:
 	POP {{r4}}
 	BX lr
 
-"#);
+"#
+);
 
 unsafe extern "C" {
-    pub fn conv_into_bi(r1: u32, r2: u32, s1: *mut u32, s2: *mut u32, t: *mut u32);
+    pub fn conv_into_bi(
+        r1: u32,
+        r2: u32,
+        s1: *mut u32,
+        s2: *mut u32,
+        t: *mut u32,
+    );
 }
-core::arch::global_asm!(r#"
+core::arch::global_asm!(
+    r#"
 	.syntax unified
 	.thumb
 	.arch armv8-m.main
-	.arch_extension dsp
 
 	.text
 
@@ -120,7 +127,8 @@ Lconv_from_bi.ENTRY:
 	STR r3, [r1]
 	BX lr
 
-"#);
+"#
+);
 
 unsafe extern "C" {
     pub fn conv_from_bi(s1: *mut u32, s2: *mut u32, t: *mut u32);

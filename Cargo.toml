@@ -22,7 +22,7 @@ panic = "abort"
 overflow-checks = false
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = false
 panic = "abort" # Don't use unwinding on embedded
 # "symbols" (the stronger option) would also strip _SEGGER_RTT, which
@@ -39,6 +39,6 @@ keccak-test = { path = "sha3/test/ut" }
 keccak-kat = { path = "sha3/test/kat" }
 sha3-bench = { path = "sha3/test/bench" }
 runtime-common = { path = "runtime/common" }
-stm32h5xx-hal = { path = "3rd/stm32h5xx-hal" }
+stm32h5xx-hal = { path = "3rd/stm32h5xx-hal", default-features = false }
 epcc-keccak = { path = "sha3" }
 env_logger = "0.11"

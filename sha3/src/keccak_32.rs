@@ -92,6 +92,7 @@ fn rotl64(w: u32, r: u32, eo: usize) -> u32 {
 /// computing Chi immediately without intermediate array storage. Keeps hot data in
 /// registers to minimize cache misses and enable instruction-level parallelism.
 /// TODO: Next step is to make this function work sequentially - first with odd then even halves of the lanes.
+#[unroll_for_loops]
 #[inline]
 #[allow(dead_code)] // Reference implementation
 fn rho_pi_chi_fused<F>(state: &mut [u32; 50], lane_index_fn: F)
@@ -186,7 +187,8 @@ fn compute_d_unrolled(
 ///
 /// Note: This version unrolls the Rho+Pi and Chi steps completely (all 25 iterations),
 /// matching the codegen approach where (2*x + 3*y) % 5 is pre-computed at gen-time.
-#[allow(dead_code)] // Reference implementation
+#[inline]
+#[unroll_for_loops]
 pub fn keccak_round_parameterized(
     state: &mut [u32; 50],
     // 50 lane variable arguments: Aba0, Aba1, Abe0, Abe1, ..., Asu0, Asu1
@@ -285,13 +287,6 @@ pub fn keccak_round2(state: &mut [u32; 50], rc_e: u32, rc_o: u32) {
 
 /// Keccak Round 3: Final lazy rotated round.
 /// Calls the parameterized function with Round 3's lane configuration.
-///
-/// Note: The Python assembly version ends with `STR_W(r1, [r0, Aba1])`, an ARM Thumb-2
-/// store instruction that writes a computed value back to memory. In Rust, we achieve
-/// the same result through in-place mutation of the `state` array. The parameterized
-/// function modifies state directly, eliminating the need for an explicit final store
-/// operation. This is functionally equivalent but uses language-idiomatic approaches
-/// rather than explicit memory operations.
 #[allow(dead_code)] // Reference implementation
 pub fn keccak_round3(state: &mut [u32; 50], rc_e: u32, rc_o: u32) {
     // Final round with Round 3's lane permutation.
