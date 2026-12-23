@@ -270,6 +270,7 @@ fn keccak_round<const R: usize>(state: &mut [u32; 50], rc_e: u32, rc_o: u32) {
                 let x_plus_2 = if x >= 3 { x - 3 } else { x + 2 };
                 let j = PI_SRC[y][(x + S * y) % 5];
                 let in_c = c ^ (RHO[j] & 1) as usize;
+                // A[x,y,z] XOR (NOT A[(x+1) % 5,y,z] AND A[(x+2) % 5,y,z])
                 state[word::<R>(j, in_c)] = b[x] ^ (!b[x_plus_1] & b[x_plus_2]);
             }
         }
