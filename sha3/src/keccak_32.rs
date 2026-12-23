@@ -15,6 +15,7 @@ use crate::Permute;
 use crate::{conv_from_bi, conv_into_bi};
 use core::convert::TryInto;
 use core::iter::Iterator;
+use unroll::unroll_for_loops;
 
 #[cfg(all(target_arch = "arm", not(feature = "no_asm")))]
 use crate::keccak_permute_armv8m::epcc_keccak_permute_asm;
@@ -85,38 +86,6 @@ fn rotl64(w: u32, r: u32, eo: usize) -> u32 {
     }
 }
 
-/// XOR five lanes and return the even/odd halves of the result.
-/// Used in the Theta step.
-#[inline]
-#[allow(dead_code)] // Helper function for reference
-fn xor5_bi(
-    e0: u32,
-    o0: u32,
-    e1: u32,
-    o1: u32,
-    e2: u32,
-    o2: u32,
-    e3: u32,
-    o3: u32,
-    e4: u32,
-    o4: u32,
-) -> (u32, u32) {
-    (e0 ^ e1 ^ e2 ^ e3 ^ e4, o0 ^ o1 ^ o2 ^ o3 ^ o4)
-}
-
-/// Compute D[x] = C[x-1] XOR rotl(C[x+1], 1) for the Theta step.
-/// Returns (d_even, d_odd).
-#[inline]
-#[allow(dead_code)] // Helper function for reference
-fn theta_d_bi(c_e: &[u32; 5], c_o: &[u32; 5], x: usize) -> (u32, u32) {
-    // C[x+1] rotated left by 1 (odd rotation swaps halves)
-    let x_plus_1 = if x == 4 { 0 } else { x + 1 };
-    let x_minus_1 = if x == 0 { 4 } else { x - 1 };
-    let (re, ro) = rotl64_bi(c_e[x_plus_1], c_o[x_plus_1], 1);
-    // D[x] = C[x-1] XOR rotl(C[x+1], 1)
-    (c_e[x_minus_1] ^ re, c_o[x_minus_1] ^ ro)
-}
-
 /// Rho + Pi + Chi fused step - keeps rotated lanes in local arrays instead of global be/bo.
 ///
 /// This mirrors the assembly's approach: process row by row, loading rotated lanes,
@@ -182,6 +151,30 @@ where
     }
 }
 
+/// Compute D[x] = C[x-1] XOR rotl(C[x+1], 1) for all x in 0..5 (Theta step)
+/// this is put in seprate function, so that we can apply "unroll_for_loops" attribute
+/// This allows the compiler to eliminate the 'if' statement in
+/// theta_d_bi.
+/// Returns (d_even, d_odd).
+#[unroll_for_loops]
+#[inline]
+fn compute_d_unrolled(
+    dst_e: &mut [u32; 5],
+    dst_o: &mut [u32; 5],
+    src_e: &[u32; 5],
+    src_o: &[u32; 5],
+) {
+    for x in 0..5 {
+        // C[(x-1) % 5]
+        let x_minus_1 = if x == 0 { 4 } else { x - 1 };
+        // C[(x+1) % 5] rotated left by 1
+        let x_plus_1 = if x == 4 { 0 } else { x + 1 };
+        let (re, ro) = rotl64_bi(src_e[x_plus_1], src_o[x_plus_1], 1);
+        // D[x] = C[x-1] XOR rotl(C[x+1], 1)
+        (dst_e[x], dst_o[x]) = (src_e[x_minus_1] ^ re, src_o[x_minus_1] ^ ro);
+    }
+}
+
 /// Generic Keccak round with parameterized lane arguments.
 /// Used by Rounds 1-3 with their respective lane orderings and rotations.
 ///
@@ -200,15 +193,12 @@ pub fn keccak_round_parameterized(
     // Since Rust doesn't have tuple unpacking in function params easily,
     // we index into the state array directly using pre-mapped lane indices.
     lane_indices: &[usize; 25],
-    _round: usize, // Round number for reference/documentation
     rc_e: u32,
     rc_o: u32,
 ) {
-    // In the Rust implementation, we work directly with the state array.
-    // The lane_indices array maps the logical lanes from the Python code
-    // to actual state array indices. For most applications, this would be
-    // [0, 1, 2, 3, ..., 99] (sequential), but it allows flexibility for
-    // different permutation strategies.
+    // We work directly with the state array. The lane_indices array maps the
+    // logical lanes to actual state array indices. For most applications. It
+    // allows flexibility for different permutation strategies.
 
     // Theta: Compute C[x] = XOR of column x
     let mut ce = [0u32; 5];
@@ -219,7 +209,7 @@ pub fn keccak_round_parameterized(
         for y in 0..5 {
             let i = x + 5 * y;
             let state_idx = 2 * lane_indices[i];
-            e ^= state[state_idx];
+            e ^= state[state_idx + 0];
             o ^= state[state_idx + 1];
         }
         ce[x] = e;
@@ -227,19 +217,17 @@ pub fn keccak_round_parameterized(
     }
 
     // D[x] = C[x-1] XOR rotl(C[x+1], 1)
-    let mut de = [0u32; 5];
-    let mut do_ = [0u32; 5];
-    for x in 0..5 {
-        (de[x], do_[x]) = theta_d_bi(&ce, &co, x);
-    }
+    let mut dst_e = [0u32; 5];
+    let mut dst_o = [0u32; 5];
+    compute_d_unrolled(&mut dst_e, &mut dst_o, &ce, &co);
 
     // Apply D to all lanes
     for y in 0..5 {
         for x in 0..5 {
             let i = x + 5 * y;
             let state_idx = 2 * lane_indices[i];
-            state[state_idx] ^= de[x];
-            state[state_idx + 1] ^= do_[x];
+            state[state_idx + 0] ^= dst_e[x];
+            state[state_idx + 1] ^= dst_o[x];
         }
     }
 
@@ -252,19 +240,19 @@ pub fn keccak_round_parameterized(
     state[1] ^= rc_o;
 }
 
-/// Identity lane mapping: logical lane `i` lives at physical slot `i`.
-/// Round 0 always starts from the canonical, unrotated layout, so it is
-/// just `keccak_round_parameterized` with this table.
-const IDENTITY_LANES: [usize; 25] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-    21, 22, 23, 24,
-];
-
 /// Keccak Round 0: Classical state representation.
 /// Operates on the fresh, unrotated state with all rotation offsets at zero.
 #[allow(dead_code)] // Reference implementation
 pub fn keccak_round0(state: &mut [u32; 50], rc_e: u32, rc_o: u32) {
-    keccak_round_parameterized(state, &IDENTITY_LANES, 0, rc_e, rc_o);
+    /// Identity lane mapping: logical lane `i` lives at physical slot `i`.
+    /// Round 0 always starts from the canonical, unrotated layout, so it is
+    /// just `keccak_round_parameterized` with this table. That is the "in-place"
+    /// part of the implementation.
+    let lane_indices = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+        20, 21, 22, 23, 24,
+    ];
+    keccak_round_parameterized(state, &lane_indices, rc_e, rc_o);
 }
 
 /// Keccak Round 1: Lazy rotated state with permuted lane ordering.
@@ -280,7 +268,7 @@ pub fn keccak_round1(state: &mut [u32; 50], rc_e: u32, rc_o: u32) {
         0, 6, 12, 18, 24, 9, 10, 16, 22, 3, 13, 19, 20, 1, 7, 17, 23, 4, 5, 11,
         21, 2, 8, 14, 15,
     ];
-    keccak_round_parameterized(state, &lane_indices, 1, rc_e, rc_o);
+    keccak_round_parameterized(state, &lane_indices, rc_e, rc_o);
 }
 
 /// Keccak Round 2: Lazy rotated state with further permutation.
@@ -292,7 +280,7 @@ pub fn keccak_round2(state: &mut [u32; 50], rc_e: u32, rc_o: u32) {
         0, 10, 20, 5, 15, 3, 13, 23, 8, 18, 1, 11, 21, 6, 16, 4, 14, 24, 9, 19,
         2, 12, 22, 7, 17,
     ];
-    keccak_round_parameterized(state, &lane_indices, 2, rc_e, rc_o);
+    keccak_round_parameterized(state, &lane_indices, rc_e, rc_o);
 }
 
 /// Keccak Round 3: Final lazy rotated round.
@@ -311,7 +299,40 @@ pub fn keccak_round3(state: &mut [u32; 50], rc_e: u32, rc_o: u32) {
         0, 13, 21, 9, 17, 18, 1, 14, 22, 5, 6, 19, 2, 10, 23, 24, 7, 15, 3, 11,
         12, 20, 8, 16, 4,
     ];
-    keccak_round_parameterized(state, &lane_indices, 3, rc_e, rc_o);
+    keccak_round_parameterized(state, &lane_indices, rc_e, rc_o);
+}
+
+#[cfg(feature = "keccak32-unrolled")]
+fn permute_unrolled(state: &mut [u32; 50]) {
+    for i in 0..(ROUNDS / 4) {
+        // We need 4 unrolled rounds. Each round leaves the lanes in a different
+        // physical layout, but after 4 rounds every lane is back in its own slot.
+        //
+        // Pi (Algorithm 3 of FIPS-202) says output lane (x, y) comes from input
+        // lane ((x + 3y) % 5, x).
+        // Code stores result in place, that is result x of row y goes into slot
+        // PI_SRC[y][x'], with x' = (x + s*y) % 5. Before a round, that slot
+        // held the input lane of output (x', y), which by Pi is lane
+        // ((x' + 3y) % 5, x'). Substituting x':
+        //   first:  x' + 3y = (x + s*y) + 3y = x + (s+3)*y
+        //   second: x'      =  x + s*y
+        // So each round, logical lane (x, y) moves into a new lane T(x,y):
+        //   T(x, y) = (x + (s+3)*y, x + s*y) % 5.
+        // So now, lets represent this transformation as a matrix multiplication
+        // modulo 5:
+        //   T(x, y) =  M * (x, y),  where M = [[1, s+3], [1, s]]
+        // In this code we use s=1, with it we get M=[[1, 4], [1, 1]]. After four
+        // rounds, M is multiplied 4 times. We notice that M^4 = I (mod 5). That
+        // is, after 4 rounds the lanes return to their original positions. The lane
+        // maps L1, L2, L3 are M, M^2, M^3, and round 4 starts again from the identity.
+        //
+        // NOTE: with other values for s, the identity may be reached after 4, 8 or
+        // 24 rounds.
+        keccak_round0(state, RC[4 * i + 0].even, RC[4 * i + 0].odd);
+        keccak_round1(state, RC[4 * i + 1].even, RC[4 * i + 1].odd);
+        keccak_round2(state, RC[4 * i + 2].even, RC[4 * i + 2].odd);
+        keccak_round3(state, RC[4 * i + 3].even, RC[4 * i + 3].odd);
+    }
 }
 
 /// Apply the Keccak-f\[1600\] permutation to the bit-interleaved `state`
@@ -384,39 +405,6 @@ fn permute_small(state: &mut [u32; 50]) {
     }
 }
 
-#[cfg(feature = "keccak32-unrolled")]
-fn permute_unrolled(state: &mut [u32; 50]) {
-    for i in 0..(ROUNDS / 4) {
-        // We need 4 unrolled rounds. Each round leaves the lanes in a different
-        // physical layout, but after 4 rounds every lane is back in its own slot.
-        //
-        // Pi (Algorithm 3 of FIPS-202) says output lane (x, y) comes from input
-        // lane ((x + 3y) % 5, x).
-        // Code stores result in place, that is result x of row y goes into slot
-        // PI_SRC[y][x'], with x' = (x + s*y) % 5. Before a round, that slot
-        // held the input lane of output (x', y), which by Pi is lane
-        // ((x' + 3y) % 5, x'). Substituting x':
-        //   first:  x' + 3y = (x + s*y) + 3y = x + (s+3)*y
-        //   second: x'      =  x + s*y
-        // So each round, logical lane (x, y) moves into a new lane T(x,y):
-        //   T(x, y) = (x + (s+3)*y, x + s*y) % 5.
-        // So now, lets represent this transformation as a matrix multiplication
-        // modulo 5:
-        //   T(x, y) =  M * (x, y),  where M = [[1, s+3], [1, s]]
-        // In this code we use s=1, with it we get M=[[1, 4], [1, 1]]. After four
-        // rounds, M is multiplied 4 times. We notice that M^4 = I (mod 5). That
-        // is, after 4 rounds the lanes return to their original positions. The lane
-        // maps L1, L2, L3 are M, M^2, M^3, and round 4 starts again from the identity.
-        //
-        // NOTE: with other values for s, the identity may be reached after 4, 8 or
-        // 24 rounds.
-        keccak_round0(state, RC[4 * i + 0].even, RC[4 * i + 0].odd);
-        keccak_round1(state, RC[4 * i + 1].even, RC[4 * i + 1].odd);
-        keccak_round2(state, RC[4 * i + 2].even, RC[4 * i + 2].odd);
-        keccak_round3(state, RC[4 * i + 3].even, RC[4 * i + 3].odd);
-    }
-}
-
 impl Permute for [u32; 50] {
     fn permute(&mut self) {
         cfg_if::cfg_if! {
@@ -472,29 +460,5 @@ mod tests {
         // After odd rotation, halves swap
         assert_eq!(e, 0x9abc_def0u32.rotate_left(1));
         assert_eq!(o, 0x1234_5678u32.rotate_left(0));
-    }
-
-    #[test]
-    fn test_xor5_bi() {
-        let (e, o) = xor5_bi(
-            0x1111_1111,
-            0x2222_2222,
-            0x3333_3333,
-            0x4444_4444,
-            0x5555_5555,
-            0x6666_6666,
-            0x7777_7777,
-            0x8888_8888,
-            0x9999_9999,
-            0xaaaa_aaaa,
-        );
-        assert_eq!(
-            e,
-            0x1111_1111 ^ 0x3333_3333 ^ 0x5555_5555 ^ 0x7777_7777 ^ 0x9999_9999
-        );
-        assert_eq!(
-            o,
-            0x2222_2222 ^ 0x4444_4444 ^ 0x6666_6666 ^ 0x8888_8888 ^ 0xaaaa_aaaa
-        );
     }
 }
