@@ -23,6 +23,7 @@ use crate::keccak_permute_armv8m::epcc_keccak_permute_asm;
 // Round constants split into their even-bit and odd-bit halves (so that
 // `RC[r].even` combined with `RC[r].odd` the way [`crate::conv_from_bi`]
 // combines a lane's halves equals `crate::permutation_64::RC[r]`).
+#[derive(Clone, Copy)]
 struct RcT {
     even: u32,
     odd: u32,
@@ -192,11 +193,118 @@ const _: () = {
 };
 
 /// Index into `state` of channel `c` (0 = even, 1 = odd) of logical lane `i`
-/// at the start of round `R`.
+/// at the start of round `r`.
+const fn word_at(r: usize, i: usize, c: usize) -> usize {
+    let slot = LANES[r][i];
+    2 * slot + (SWAPPED[r][slot] ^ c)
+}
+
+/// [`word_at`] with the round as a const generic, so it folds to a constant.
 #[inline(always)]
 const fn word<const R: usize>(i: usize, c: usize) -> usize {
-    let slot = LANES[R][i];
-    2 * slot + (SWAPPED[R][slot] ^ c)
+    word_at(R, i, c)
+}
+
+/// 32-bit rotation that Rho applies to input channel `in_c` of logical lane
+/// `i` (same rule as [`rotl64`]).
+const fn rho32(i: usize, in_c: usize) -> u32 {
+    let r = RHO[i];
+    if r & 1 == 0 || in_c == 0 {
+        r >> 1
+    } else {
+        (r + 1) >> 1
+    }
+}
+
+// Lazy rotation (as in the hand-written assembly by Huang/Adomnicai).
+//
+// Chi computes b0 ^ (!b1 & b2) with bk = rotl(vk, rk). ARM folds a rotation
+// into the second operand of `eor`/`bic` for free, but `bic Rd, Rn, Rm, ror`
+// only rotates Rm, so one of b1/b2 would need a separate `mov Rd, Rm, ror`
+// (~48 per round). Instead the output is stored rotated right by r2:
+//
+//     rotr(out, r2) = rotl(v0, r0 - r2) ^ (!rotl(v1, r1 - r2) & v2)
+//
+// which needs no extra instruction. The "pending" rotation r2 is undone where
+// the word is next read, again for free: `eor C, C, s, ror #p` in Theta and
+// `eor v, d, s, ror #p` before Rho. Because it is undone at read time (not
+// carried into the next round's rotations), what a round leaves pending only
+// depends on that round, so the pattern repeats every 4 rounds like the lane
+// layout does.
+//
+// Which rounds store lazily is set by [`LAZY_ROUND`]:
+//  (a) rounds 0-2 lazy, round 3 normal: round 3 pays the ~48 `mov ror`, but
+//      nothing is pending at the start of round 0, so no conversion is needed.
+//  (b) all rounds lazy: `permute_unrolled` rotates the state into the lazy
+//      form once before the 24 rounds and back once after (~100 rotations).
+// With (a), PEND[0] is all zeros and `enter_lazy`/`leave_lazy` compile away.
+
+/// Whether round `r` (0..=3) stores its Chi outputs lazily. Option (b).
+const LAZY_ROUND: [bool; 4] = [true, true, true, true];
+
+/// PEND[r][w]: pending left rotation of physical word `w` at the start of
+/// round `r` (in the steady state; PEND[0] is what round 3 leaves behind).
+/// The true value of the word is `state[w].rotate_left(PEND[r][w])`.
+const PEND: [[u32; 50]; 4] = pend_tables();
+
+const fn pend_tables() -> [[u32; 50]; 4] {
+    let mut t = [[0u32; 50]; 4];
+    let mut r = 0;
+    while r < 4 {
+        if !LAZY_ROUND[r] {
+            // Stored normally: nothing pending at the start of round r + 1.
+            r += 1;
+            continue;
+        }
+        let mut y = 0;
+        while y < 5 {
+            let mut c = 0;
+            while c < 2 {
+                let mut x = 0;
+                while x < 5 {
+                    // Same output slot and b2 input as in `keccak_round`.
+                    let j = PI_SRC[y][(x + S * y) % 5];
+                    let jc = c ^ (RHO[j] & 1) as usize;
+                    let i2 = PI_SRC[y][(x + 2) % 5];
+                    let ic2 = c ^ (RHO[i2] & 1) as usize;
+                    t[(r + 1) % 4][word_at(r, j, jc)] = rho32(i2, ic2);
+                    x += 1;
+                }
+                c += 1;
+            }
+            y += 1;
+        }
+        r += 1;
+    }
+    t
+}
+
+/// Round constants pre-rotated for Iota on lazily stored words: Iota acts
+/// after Chi, on lane (0, 0) in words 0/1 (see the assert above), which hold
+/// the value rotated right by the pending rotation of the next round.
+#[cfg_attr(not(feature = "keccak32-unrolled"), allow(dead_code))]
+const RC_LAZY: [RcT; ROUNDS] = rc_lazy_table();
+
+#[cfg_attr(not(feature = "keccak32-unrolled"), allow(dead_code))]
+const fn rc_lazy_table() -> [RcT; ROUNDS] {
+    let mut t = [RcT { even: 0, odd: 0 }; ROUNDS];
+    let mut k = 0;
+    while k < ROUNDS {
+        let next = (k % 4 + 1) % 4;
+        t[k] = RcT {
+            even: RC[k].even.rotate_right(PEND[next][0]),
+            odd: RC[k].odd.rotate_right(PEND[next][1]),
+        };
+        k += 1;
+    }
+    t
+}
+
+/// True value of channel `c` of logical lane `i` at the start of round `R`.
+#[inline(always)]
+fn rd<const R: usize>(state: &[u32; 50], i: usize, c: usize) -> u32 {
+    let w = word::<R>(i, c);
+    state[w].rotate_left(PEND[R][w])
 }
 
 /// Compute D[x] = C[x-1] XOR rotl(C[x+1], 1) for all x in 0..5 (Theta step)
@@ -237,8 +345,8 @@ fn keccak_round<const R: usize>(state: &mut [u32; 50], rc_e: u32, rc_o: u32) {
         let mut e = 0u32;
         let mut o = 0u32;
         for y in 0..5 {
-            e ^= state[word::<R>(x + 5 * y, 0)];
-            o ^= state[word::<R>(x + 5 * y, 1)];
+            e ^= rd::<R>(state, x + 5 * y, 0);
+            o ^= rd::<R>(state, x + 5 * y, 1);
         }
         ce[x] = e;
         co[x] = o;
@@ -255,42 +363,75 @@ fn keccak_round<const R: usize>(state: &mut [u32; 50], rc_e: u32, rc_o: u32) {
         for c in 0..2 {
             // Rho+Pi: output channel `c` of lane `i` comes from input channel
             // `c` if RHO[i] is even, from the other channel if it is odd.
-            let mut b = [0u32; 5];
+            // v[x] is the Theta output, not yet rotated by Rho; rot[x] is
+            // the Rho rotation still to apply to it.
+            let mut v = [0u32; 5];
+            let mut rot = [0u32; 5];
             for x in 0..5 {
                 let i = PI_SRC[y][x];
                 let in_c = c ^ (RHO[i] & 1) as usize;
                 let d = if in_c == 0 { de[i % 5] } else { do_[i % 5] };
-                b[x] = rotl64(state[word::<R>(i, in_c)] ^ d, RHO[i], in_c);
+                v[x] = rd::<R>(state, i, in_c) ^ d;
+                rot[x] = rho32(i, in_c);
             }
 
-            // Chi: A[x] XOR (NOT A[x+1] AND A[x+2]). Output x is written over
-            // the word this half-row read for input lane PI_SRC[y][(x + S*y) % 5].
+            // Chi: A[x] XOR (NOT A[x+1] AND A[x+2]). In a lazy round it is
+            // stored rotated right by A[x+2]'s Rho rotation (see [`PEND`]),
+            // otherwise unrotated. Output x is written over the word this
+            // half-row read for input lane PI_SRC[y][(x + S*y) % 5].
             for x in 0..5 {
-                let x_plus_1 = if x == 4 { 0 } else { x + 1 };
-                let x_plus_2 = if x >= 3 { x - 3 } else { x + 2 };
+                let x1 = if x == 4 { 0 } else { x + 1 };
+                let x2 = if x >= 3 { x - 3 } else { x + 2 };
                 let j = PI_SRC[y][(x + S * y) % 5];
                 let in_c = c ^ (RHO[j] & 1) as usize;
-                state[word::<R>(j, in_c)] = b[x] ^ (!b[x_plus_1] & b[x_plus_2]);
+                let lazy = if LAZY_ROUND[R] { rot[x2] } else { 0 };
+                let b0 = v[x].rotate_left(rot[x].wrapping_sub(lazy) & 31);
+                let b1 = v[x1].rotate_left(rot[x1].wrapping_sub(lazy) & 31);
+                let b2 = v[x2].rotate_left(rot[x2].wrapping_sub(lazy) & 31);
+                state[word::<R>(j, in_c)] = b0 ^ (!b1 & b2);
             }
         }
     }
 
     // Iota: lane (0, 0) is always in slot 0, unswapped (checked above).
+    // `rc_e`/`rc_o` come from RC_LAZY, already rotated to match.
     state[0] ^= rc_e;
     state[1] ^= rc_o;
 }
 
+/// Rotate every word right by `PEND[0]`: canonical state -> lazy form.
+#[inline(always)]
+#[unroll_for_loops]
+#[cfg_attr(not(feature = "keccak32-unrolled"), allow(dead_code))]
+fn enter_lazy(state: &mut [u32; 50]) {
+    for w in 0..50 {
+        state[w] = state[w].rotate_right(PEND[0][w]);
+    }
+}
+
+/// Inverse of [`enter_lazy`].
+#[inline(always)]
+#[unroll_for_loops]
+#[cfg_attr(not(feature = "keccak32-unrolled"), allow(dead_code))]
+fn leave_lazy(state: &mut [u32; 50]) {
+    for w in 0..50 {
+        state[w] = state[w].rotate_left(PEND[0][w]);
+    }
+}
+
 #[cfg(feature = "keccak32-unrolled")]
 fn permute_unrolled(state: &mut [u32; 50]) {
+    enter_lazy(state);
     for i in 0..(ROUNDS / 4) {
         // Four rounds per iteration: each round leaves lanes in different slots
         // (and some halves swapped), and only after 4 rounds is the layout back
         // to the canonical one. See [`S`] for the derivation.
-        keccak_round::<0>(state, RC[4 * i + 0].even, RC[4 * i + 0].odd);
-        keccak_round::<1>(state, RC[4 * i + 1].even, RC[4 * i + 1].odd);
-        keccak_round::<2>(state, RC[4 * i + 2].even, RC[4 * i + 2].odd);
-        keccak_round::<3>(state, RC[4 * i + 3].even, RC[4 * i + 3].odd);
+        keccak_round::<0>(state, RC_LAZY[4 * i + 0].even, RC_LAZY[4 * i + 0].odd);
+        keccak_round::<1>(state, RC_LAZY[4 * i + 1].even, RC_LAZY[4 * i + 1].odd);
+        keccak_round::<2>(state, RC_LAZY[4 * i + 2].even, RC_LAZY[4 * i + 2].odd);
+        keccak_round::<3>(state, RC_LAZY[4 * i + 3].even, RC_LAZY[4 * i + 3].odd);
     }
+    leave_lazy(state);
 }
 
 /// Apply the Keccak-f\[1600\] permutation to the bit-interleaved `state`

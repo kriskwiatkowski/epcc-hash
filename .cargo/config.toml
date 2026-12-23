@@ -1,5 +1,8 @@
+# The only thumbv8m.main target here is the Cortex-M33 (STM32H573). Without a
+# CPU, LLVM schedules for a generic deep-pipeline core: it interleaves work
+# across Keccak rounds and spills ~40 extra words per round.
 [target.thumbv8m.main-none-eabi]
-rustflags = ["-C", "link-arg=-Tlink.x"]
+rustflags = ["-C", "link-arg=-Tlink.x", "-C", "target-cpu=cortex-m33"]
 
 [target.thumbv7m-none-eabi]
 rustflags = ["-C", "link-arg=-Tlink.x"]
