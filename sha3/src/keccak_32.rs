@@ -86,25 +86,43 @@ fn rotl64(w: u32, r: u32, eo: usize) -> u32 {
     }
 }
 
-/// Pi (Algorithm 3 of FIPS-202): output lane A'[x,y] comes from input lane
-/// A[PI_SRC[y][x]], with PI_SRC[y][x] = (x + 3y) % 5 + 5x. Precomputed so
-/// the unrolled rounds never evaluate `% 5` at runtime.
-const PI_SRC: [[usize; 5]; 5] = [
-    [0, 6, 12, 18, 24], // y=0
-    [3, 9, 10, 16, 22], // y=1
-    [1, 7, 13, 19, 20], // y=2
-    [4, 5, 11, 17, 23], // y=3
-    [2, 8, 14, 15, 21], // y=4
-];
+/// The table corresponds to Algorithm 3 of FIPS-202. The implementation doesn't perform
+/// the Pi step at runtime (rotation of lanes), but it uses this precomputed table instead
+/// in order to implement in-place processing.
+/// To do that we need to be able to answer the question: "Which lane of A does the output
+/// lane A'[x,y] come from?". That is we need to know the source lane in A for each output
+/// lane in A'.
+/// To compute it we use the inverse of the PI mapping. Looking at algorithm 3 from FIPS-202
+/// we know that A'[x,y,z] = A[(x+3y)%5, x, z]. We can then define X = (x+3y) % 5 and Y = x,
+/// the table (array) can be computed using X and Y as the coordinates of the source lane
+/// in A: PI_SRC[y][x] = X + 5*Y = (x+3y)%5 + 5*x.
+/// We precompute this table at compile time to avoid calculating % 5 at runtime. The resulting
+/// table is shown below:
+///
+///    [0, 6, 12, 18, 24], // y=0
+///    [3, 9, 10, 16, 22], // y=1
+///    [1, 7, 13, 19, 20], // y=2
+///    [4, 5, 11, 17, 23], // y=3
+///    [2, 8, 14, 15, 21], // y=4
+///
+/// So, when algorithm needs A'[x,y] then it looks at PI_SRC[y][x], which gives the location
+/// of the lane in A table that it needs.
+const PI_SRC: [[usize; 5]; 5] = calc_pi_src();
 
-// In-place state layout (the scheme of XKCP's KeccakP-1600-inplace32BI.c).
-//
-// A round is computed one half-row at a time: the 5 words of one channel
-// (even or odd) of one output row. Each half-row is written back into the
-// same 5 words it read, so no second buffer is needed and only 5 rotated
-// values are live at once - few enough to stay in Cortex-M registers.
-// Gathering both channels of a row first (10 live values plus the 10 D
-// values) does not fit and spills.
+const fn calc_pi_src() -> [[usize; 5]; 5] {
+    let mut t = [[0usize; 5]; 5];
+    let mut y = 0;
+    while y < 5 {
+        let mut x = 0;
+        while x < 5 {
+            t[y][x] = ((x + 3 * y) % 5) + (5 * x);
+            x += 1;
+        }
+        y += 1;
+    }
+    t
+}
+
 //
 // Writing results where their inputs came from means two things move from
 // round to round, and both are tracked statically in the tables below:
@@ -192,7 +210,7 @@ const _: () = {
 };
 
 /// Index into `state` of channel `c` (0 = even, 1 = odd) of logical lane `i`
-/// at the start of round `R`.
+/// at the start of round `R` (for R=0,1,2 or 3).
 #[inline(always)]
 const fn word<const R: usize>(i: usize, c: usize) -> usize {
     let slot = LANES[R][i];
@@ -223,6 +241,13 @@ fn compute_d_unrolled(
     }
 }
 
+/// A round is computed one half-row at a time: the 5 words of one channel
+/// (even or odd) of one output row. Each half-row is written back into the
+/// same 5 words it read, so no second buffer is needed and only 5 rotated
+/// values are live at once - few enough to stay in Cortex-M registers.
+/// Gathering both channels of a row first (10 live values plus the 10 D
+/// values) does not fit and spills.
+///
 /// One Keccak round on the in-place layout as it stands at the start of
 /// round `R` (0..=3, see [`LANES`] and [`SWAPPED`]). `R` is a const generic so
 /// that, after unrolling, every `word::<R>(..)` is a constant state offset.
