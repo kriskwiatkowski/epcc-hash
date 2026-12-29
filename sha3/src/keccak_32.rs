@@ -58,7 +58,6 @@ const RC: [RcT; ROUNDS] = [
 /// Rotate a bit-interleaved 64-bit lane left by `r` bits.
 /// Even/odd halves and rotations of odd amounts cause swaps.
 #[inline(always)]
-#[allow(dead_code)] // Used in documentation examples
 fn rotl64_bi(e: u32, o: u32, r: u32) -> (u32, u32) {
     if r % 2 == 0 {
         // todo & 1
@@ -68,45 +67,48 @@ fn rotl64_bi(e: u32, o: u32, r: u32) -> (u32, u32) {
     }
 }
 
-/// Rotate a bit-interleaved 64-bit lane left by `r` bits.
-/// Even/odd halves and rotations of odd amounts cause swaps.
+// Rotate a bit-interleaved 64-bit lane left by `r` bits.
+// Even/odd halves and rotations of odd amounts cause swaps.
 #[inline(always)]
-#[allow(dead_code)] // Used in documentation examples
 fn rotl64(w: u32, r: u32, eo: usize) -> u32 {
     if r & 1 == 0 {
         // Rotate is even -> odd stays odd, even stays even
         w.rotate_left(r >> 1)
     } else {
-        // Rotate is odd -> odd becomes even, even becomes odd
+        // Rotate is odd
         if eo == 0 {
+            // eo == 0 means even half, which becomes odd after odd rotation
             w.rotate_left(r >> 1)
         } else {
+            // eo == 1 means odd half, which becomes even after odd rotation
             w.rotate_left((r + 1) >> 1)
         }
     }
 }
 
-/// The table corresponds to Algorithm 3 of FIPS-202. The implementation doesn't perform
-/// the Pi step at runtime (rotation of lanes), but it uses this precomputed table instead
-/// in order to implement in-place processing.
-/// To do that we need to be able to answer the question: "Which lane of A does the output
-/// lane A'[x,y] come from?". That is we need to know the source lane in A for each output
-/// lane in A'.
-/// To compute it we use the inverse of the PI mapping. Looking at algorithm 3 from FIPS-202
-/// we know that A'[x,y,z] = A[(x+3y)%5, x, z]. We can then define X = (x+3y) % 5 and Y = x,
-/// the table (array) can be computed using X and Y as the coordinates of the source lane
-/// in A: PI_SRC[y][x] = X + 5*Y = (x+3y)%5 + 5*x.
-/// We precompute this table at compile time to avoid calculating % 5 at runtime. The resulting
-/// table is shown below:
-///
-///    [0, 6, 12, 18, 24], // y=0
-///    [3, 9, 10, 16, 22], // y=1
-///    [1, 7, 13, 19, 20], // y=2
-///    [4, 5, 11, 17, 23], // y=3
-///    [2, 8, 14, 15, 21], // y=4
-///
-/// So, when algorithm needs A'[x,y] then it looks at PI_SRC[y][x], which gives the location
-/// of the lane in A table that it needs.
+// The table corresponds to Algorithm 3 of FIPS-202. The implementation doesn't perform
+// the Pi step at runtime (rotation of lanes), but it uses this precomputed table instead
+// in order to implement in-place processing.
+// To do that we need to be able to answer the question: "Which lane of A does the output
+// lane A'[x,y] come from?". That is we need to know the source lane in A for each output
+// lane in A'.
+//
+// To compute it we use the inverse of the PI mapping. Looking at algorithm 3 from FIPS-202
+// we know that A'[x,y,z] = A[(x+3y)%5, x, z]. We can then define X = (x+3y) % 5 and Y = x,
+// the table (array) can be computed using X and Y as the coordinates of the source lane
+// in A: PI_SRC[y][x] = X + 5*Y = (x+3y)%5 + 5*x.
+//
+// We precompute this table at compile time to avoid calculating % 5 at runtime. The
+// resulting table is shown below:
+//
+//    [0, 6, 12, 18, 24], // y=0
+//    [3, 9, 10, 16, 22], // y=1
+//    [1, 7, 13, 19, 20], // y=2
+//    [4, 5, 11, 17, 23], // y=3
+//    [2, 8, 14, 15, 21], // y=4
+//
+// So, when algorithm needs A'[x,y] then it looks at PI_SRC[y][x], which gives the location
+// of the lane in A table that it needs.
 const PI_SRC: [[usize; 5]; 5] = calc_pi_src();
 
 const fn calc_pi_src() -> [[usize; 5]; 5] {
@@ -123,7 +125,6 @@ const fn calc_pi_src() -> [[usize; 5]; 5] {
     t
 }
 
-//
 // Writing results where their inputs came from means two things move from
 // round to round, and both are tracked statically in the tables below:
 //
@@ -278,6 +279,11 @@ fn keccak_round<const R: usize>(state: &mut [u32; 50], rc_e: u32, rc_o: u32) {
     // row `y`) at a time.
     for y in 0..5 {
         for c in 0..2 {
+            // In a first loop we read values from the input lanes PI_SRC[y][0..4]
+            // do computation on them, mix, and write back to the state array at
+            // possitions PI_SRC[y][0..5]. This is the "in-place" processing of the
+            // Keccak permutation for the Chi step.
+
             // Rho+Pi: output channel `c` of lane `i` comes from input channel
             // `c` if RHO[i] is even, from the other channel if it is odd.
             let mut b = [0u32; 5];
@@ -309,9 +315,43 @@ fn keccak_round<const R: usize>(state: &mut [u32; 50], rc_e: u32, rc_o: u32) {
 #[cfg(feature = "keccak32-unrolled")]
 fn permute_unrolled(state: &mut [u32; 50]) {
     for i in 0..(ROUNDS / 4) {
-        // Four rounds per iteration: each round leaves lanes in different slots
-        // (and some halves swapped), and only after 4 rounds is the layout back
-        // to the canonical one. See [`S`] for the derivation.
+        // This code uses efficient in-place processing. This allows us to perform
+        // the Keccak permutation efficiently without extra memory for storing the
+        // result in each round.
+        //
+        // In-place processing requires careful handling of lane positions and
+        // rotations. Namely, we notice that after each round, the logical lanes are
+        // permuted according to a fixed transformation, and after four rounds, they
+        // return to their original positions.
+        //
+        // Next we prove that indeed we get identity after four rounds. In the Chi
+        // step, the implementation reads a row of 5 lanes with location PI_SRC[y][0..5]
+        // does computation and writes the results back to those 5 slots. The
+        // implementation must use only those 5 slots and it has (5!)=120 possibilities
+        // to choose for the order of writing back the results. We want to choose
+        // an order, so that implementation avoids bookkeeping complexity and it repeats
+        // every round or few of them.
+        // We restrict the choice (from 120 possibilities) to the simplest nontrivial
+        // family, that is "shift by a constant amount 'k'" (x+k)%5 and then let this
+        // linear transformation depend on the row as k=S*y (one global parameter S,
+        // scaling with row 'y'). NOTE: this choice is not derived from keccak spec,
+        // but it is purely this implementation choice.
+        //
+        // Now we need to look at Pi step - it says that output lane (a,y) reads from
+        // input lane ((a + 3*y) % 5, a). Plugging a = (x+S*y) % 5 into Pi, we read
+        // from T(x,y) = (x + (S+3)*y, x + S*y) % 5, compute result and write to (x, y).
+        //
+        // Now, we prove that after four rounds, this transformation returns to the
+        // identity. Lets represent this transformation as a matrix multiplication
+        // modulo 5:
+        //   T(x, y) =  M * (x, y),  where M = [[1, s+3], [1, s]]
+        // After four rounds, M is multiplied 4 times. It is easy to note that
+        // M^4 = I (mod 5). That is, after 4 rounds the lanes return to their original
+        // positions.
+        //
+        // This implementation uses S=2. Other values of S, namely S={1,4,8} at periods
+        // (4,8,24) also give an identity. BUT S=1 doesn't work with bit-interleaving
+        // and S=4 and 8 would generate larger binary as more code gets unrolled.
         keccak_round::<0>(state, RC[4 * i + 0].even, RC[4 * i + 0].odd);
         keccak_round::<1>(state, RC[4 * i + 1].even, RC[4 * i + 1].odd);
         keccak_round::<2>(state, RC[4 * i + 2].even, RC[4 * i + 2].odd);
