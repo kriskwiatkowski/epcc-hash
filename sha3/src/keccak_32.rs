@@ -86,6 +86,17 @@ fn rotl64(w: u32, r: u32, eo: usize) -> u32 {
     }
 }
 
+// The 'S' constant used to calculate T(x,y) = (x + (S+3)*y, x + S*y) % 5 (see
+// long comment in the permute_unrolled function).
+// With S = 2, the matrix M = [[1, 5], [1, 2]] (mod 5) = [[1, 0], [1, 2]] (mod 5).
+// Then M^4 = [[1, 0], [15, 16]] (mod 5) = I (mod 5), so after 4 rounds every
+// lane is back in its own slot. LANES[1..4] are M, M^2, M^3.
+// Note that we can't use S=1, as with odd Rho offsets the output's even
+// half is computed from the input's odd half and stored in the input's
+// word. So the slot's halves swap. With S = 2 these swaps also cancel after 4
+// rounds. Which is why we choose S = 2.
+const S: usize = 2;
+
 // The table corresponds to Algorithm 3 of FIPS-202. The implementation doesn't perform
 // the Pi step at runtime (rotation of lanes), but it uses this precomputed table instead
 // in order to implement in-place processing.
@@ -109,9 +120,19 @@ fn rotl64(w: u32, r: u32, eo: usize) -> u32 {
 //
 // So, when algorithm needs A'[x,y] then it looks at PI_SRC[y][x], which gives the location
 // of the lane in A table that it needs.
-const PI_SRC: [[usize; 5]; 5] = calc_pi_src();
+const PI_SRC: [[usize; 5]; 5] = pi_tables();
 
-const fn calc_pi_src() -> [[usize; 5]; 5] {
+// Stores physical location of lanes at the beginning of each round. This implementation
+// doesn't perform the Pi step at runtime, but instead relies on this precomputed table
+// according to mapping defined by T(x, y). This transformation has order 4 (i.e.,
+// T^4(x,y) = (x,y) for all x,y - applying it 4 times gives the identity mapping). Hence,
+// we need 4 arrays that store those locations in 4 different cases.
+const LANES: [[usize; 25]; 5] = lane_tables(4);
+
+const SWAPPED: [[usize; 25]; 5] = swap_tables();
+
+// Follows section 3.2.3 of FIPS-202 for the calculation of the PI_SRC table.
+const fn pi_tables() -> [[usize; 5]; 5] {
     let mut t = [[0usize; 5]; 5];
     let mut y = 0;
     while y < 5 {
@@ -125,49 +146,56 @@ const fn calc_pi_src() -> [[usize; 5]; 5] {
     t
 }
 
-// Writing results where their inputs came from means two things move from
-// round to round, and both are tracked statically in the tables below:
-//
-// 1. Lane position. Output x of row y is stored in the slot of input lane
-//    PI_SRC[y][x'], with x' = (x + S*y) % 5. Before the round that slot held
-//    the input of output (x', y), which by Pi is lane ((x' + 3y) % 5, x').
-//    Substituting x':
-//      first:  x' + 3y = x + (S+3)*y
-//      second: x'      = x + S*y
-//    so each round logical lane (x, y) moves to
-//      T(x, y) = M * (x, y) (mod 5),  M = [[1, S+3], [1, S]].
-//    For S = 2, M = [[1, 5], [1, 2]] = [[1, 0], [1, 2]] (mod 5): x never
-//    changes, so lanes stay in their column and only the row moves. And
-//    M^4 = [[1, 0], [15, 16]] = I (mod 5), so after 4 rounds every lane is
-//    back in its own slot. LANES[1..4] are M, M^2, M^3.
-// 2. Which word holds the even half. With an odd Rho offset the output's
-//    even half is computed from the input's odd half and stored in that
-//    input's word, so the slot's halves swap. With S = 2 these swaps also
-//    cancel after 4 rounds. (With S = 1 the lanes return but 16 slots are
-//    still swapped, so S = 1 cannot be looped every 4 rounds.)
-const S: usize = 2;
+// Computes the new coordinates of a lane after applying the rotation mapping T(x, y).
+// T(x,y) says that output lane (x,y) reads from location T(x, y).
+const fn T(x: usize, y: usize) -> (usize, usize) {
+    ((x + (S + 3) * y) % 5, (x + S * y) % 5)
+}
 
-/// `LANES[r][i]`: slot holding logical lane `i` at the start of round `r % 4`.
-const LANES: [[usize; 25]; 5] = lane_tables();
+// Convert 2D coordinates (x, y) to a flat index in the 5x5 array.
+const fn xy2idx(x: usize, y: usize) -> usize {
+    x + 5 * y
+}
 
-/// `SWAPPED[r][slot]`: 1 if that slot keeps its even half in word 1 (and the
-/// odd half in word 0) at the start of round `r % 4`.
-const SWAPPED: [[usize; 25]; 5] = swap_tables();
-
-const fn lane_tables() -> [[usize; 25]; 5] {
+// Instead of calculating the lane positions at runtime for the Pi step, we store them in
+// LANES[] array. The table is built using the rotation mapping T(x, y).
+const fn lane_tables(gen: usize) -> [[usize; 25]; 5] {
     let mut t = [[0usize; 25]; 5];
     let mut i = 0;
+
+    // generation-0: It is just the identity mapping
     while i < 25 {
         t[0][i] = i;
         i += 1;
     }
+
+    // generation-1 to -3: Compute lane location table using T(x, y). Same table
+    // is used for all generations 1-3.
+    let mut loc = [0usize; 25];
+    let mut y = 0;
+    while y < 5 {
+        let mut x = 0;
+        while x < 5 {
+            let (sx, sy) = T(x, y);
+            loc[xy2idx(x, y)] = xy2idx(sx, sy);
+            x += 1;
+        }
+        y += 1;
+    }
+
     let mut r = 0;
-    while r < 4 {
+    while r < gen {
         let mut y = 0;
         while y < 5 {
             let mut x = 0;
             while x < 5 {
-                t[r + 1][x + 5 * y] = t[r][PI_SRC[y][(x + S * y) % 5]];
+                // Applies T(x, y) to get the index of physical location of the
+                // lane (x,y) in a generation-X. Note that for generation-1 the
+                // T(x,y) is applied once, for generation-2 it is applied twice
+                // (T(T(x,y))), and so on until we get identity.
+                let idx = xy2idx(x, y);
+                let t_rot = loc[idx];
+                t[r + 1][idx] = t[r][t_rot];
                 x += 1;
             }
             y += 1;
@@ -198,15 +226,15 @@ const fn swap_tables() -> [[usize; 25]; 5] {
 // also assumes lane (0, 0) is always in slot 0 with its even half in word 0.
 const _: () = {
     let mut i = 0;
-    while i < 25 {
-        assert!(LANES[4][i] == i);
-        assert!(SWAPPED[4][i] == 0);
-        i += 1;
-    }
     let mut r = 0;
     while r < 4 {
         assert!(LANES[r][0] == 0 && SWAPPED[r][0] == 0);
         r += 1;
+    }
+    while i < 25 {
+        assert!(LANES[4][i] == i);
+        assert!(SWAPPED[4][i] == 0);
+        i += 1;
     }
 };
 
@@ -263,8 +291,9 @@ fn keccak_round<const R: usize>(state: &mut [u32; 50], rc_e: u32, rc_o: u32) {
         let mut e = 0u32;
         let mut o = 0u32;
         for y in 0..5 {
-            e ^= state[word::<R>(x + 5 * y, 0)];
-            o ^= state[word::<R>(x + 5 * y, 1)];
+            let idx = xy2idx(x, y);
+            e ^= state[word::<R>(idx, 0)];
+            o ^= state[word::<R>(idx, 1)];
         }
         ce[x] = e;
         co[x] = o;
@@ -347,7 +376,8 @@ fn permute_unrolled(state: &mut [u32; 50]) {
         //   T(x, y) =  M * (x, y),  where M = [[1, s+3], [1, s]]
         // After four rounds, M is multiplied 4 times. It is easy to note that
         // M^4 = I (mod 5). That is, after 4 rounds the lanes return to their original
-        // positions.
+        // positions. We call those four distinct transformations T, T^2, T^3, and T^4,
+        // a generation-X (where generation-0 is an identity).
         //
         // This implementation uses S=2. Other values of S, namely S={1,4,8} at periods
         // (4,8,24) also give an identity. BUT S=1 doesn't work with bit-interleaving
