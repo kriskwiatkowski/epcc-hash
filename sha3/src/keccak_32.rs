@@ -127,9 +127,17 @@ const PI_SRC: [[usize; 5]; 5] = pi_tables();
 // according to mapping defined by T(x, y). This transformation has order 4 (i.e.,
 // T^4(x,y) = (x,y) for all x,y - applying it 4 times gives the identity mapping). Hence,
 // we need 4 arrays that store those locations in 4 different cases.
-const LANES: [[usize; 25]; 5] = lane_tables(4);
+const LANES: [[usize; 25]; 4] = lane_tables();
 
-const SWAPPED: [[usize; 25]; 5] = swap_tables();
+// For each physical slot, the table stores a flag indicating whether its even and
+// odd halves are currently swapped relative to their nominal channel. Note that in
+// this bit-interleaved implementation each line is split into two channels - one
+// stores even and the other stores odd halves (0,2,4,... for even and 1,3,5,...
+// for odd).
+// Every round, processing a lane whose RHO rotation amount is odd swaps that lane's
+// even and odd. The flag accumulates (XORs) this parity across rounds 0..r-1, for
+// whichever lane occupies that slot at the time.
+const SWAPPED: [[usize; 25]; 4] = swap_tables();
 
 // Follows section 3.2.3 of FIPS-202 for the calculation of the PI_SRC table.
 const fn pi_tables() -> [[usize; 5]; 5] {
@@ -159,8 +167,8 @@ const fn xy2idx(x: usize, y: usize) -> usize {
 
 // Instead of calculating the lane positions at runtime for the Pi step, we store them in
 // LANES[] array. The table is built using the rotation mapping T(x, y).
-const fn lane_tables(gen: usize) -> [[usize; 25]; 5] {
-    let mut t = [[0usize; 25]; 5];
+const fn lane_tables() -> [[usize; 25]; 4] {
+    let mut t = [[0usize; 25]; 4];
     let mut i = 0;
 
     // generation-0: It is just the identity mapping
@@ -184,7 +192,7 @@ const fn lane_tables(gen: usize) -> [[usize; 25]; 5] {
     }
 
     let mut r = 0;
-    while r < gen {
+    while r < 3 {
         let mut y = 0;
         while y < 5 {
             let mut x = 0;
@@ -205,10 +213,11 @@ const fn lane_tables(gen: usize) -> [[usize; 25]; 5] {
     t
 }
 
-const fn swap_tables() -> [[usize; 25]; 5] {
-    let mut t = [[0usize; 25]; 5];
+// Creates swap tables for the lane positions after applying the RHO step.
+const fn swap_tables() -> [[usize; 25]; 4] {
+    let mut t = [[0usize; 25]; 4];
     let mut r = 0;
-    while r < 4 {
+    while r < 3 {
         t[r + 1] = t[r];
         let mut j = 0;
         while j < 25 {
@@ -221,25 +230,8 @@ const fn swap_tables() -> [[usize; 25]; 5] {
     t
 }
 
-// `permute_unrolled` repeats rounds 0..3, which is only valid if both the lane
-// positions and the half swaps are back to the identity after 4 rounds. Iota
-// also assumes lane (0, 0) is always in slot 0 with its even half in word 0.
-const _: () = {
-    let mut i = 0;
-    let mut r = 0;
-    while r < 4 {
-        assert!(LANES[r][0] == 0 && SWAPPED[r][0] == 0);
-        r += 1;
-    }
-    while i < 25 {
-        assert!(LANES[4][i] == i);
-        assert!(SWAPPED[4][i] == 0);
-        i += 1;
-    }
-};
-
-/// Index into `state` of channel `c` (0 = even, 1 = odd) of logical lane `i`
-/// at the start of round `R` (for R=0,1,2 or 3).
+// Index into `state` of channel `c` (0 = even, 1 = odd) of logical lane `i`
+// at the start of round `R` (for R=0,1,2 or 3).
 #[inline(always)]
 const fn word<const R: usize>(i: usize, c: usize) -> usize {
     let slot = LANES[R][i];

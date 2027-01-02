@@ -29,7 +29,7 @@ const fn rho() -> [u32; 25] {
     while t < 24 {
         // Compute the rotation offset for the current lane.
         let idx = (co.0 + 5 * co.1) as usize;
-        r[idx] = (((t + 1) * (t + 2) / 2) % W);
+        r[idx] = ((t + 1) * (t + 2) / 2) % W;
 
         // Update the coordinates for the next lane.
         co = (co.1, (2 * co.0 + 3 * co.1) % 5);
